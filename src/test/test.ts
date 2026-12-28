@@ -1,6 +1,6 @@
 import { TestScheduler } from 'rxjs/testing';
 import { expect } from 'chai';
-import { ObservableNotification, MonoTypeOperatorFunction, Observable, Observer, Subscription, defer, of, concat, throwError, NEVER } from 'rxjs';
+import { ObservableNotification, MonoTypeOperatorFunction, Observable, Observer, Subject, Subscription, defer, of, concat, throwError, NEVER } from 'rxjs';
 import { map } from 'rxjs/internal/operators/map';
 import { filter } from 'rxjs/internal/operators/filter';
 import { dematerialize } from 'rxjs/internal/operators/dematerialize';
@@ -473,6 +473,68 @@ describe("System", function () {
                 if (!(deepEqual(recordedEvents, possibility1) || deepEqual(recordedEvents, possibility2))) {
                     expect.fail(recordedEvents, possibility1);
                 }
+            });
+        });
+
+        describe("errors thrown while requests are handled", function () {
+            const error = new Error('Effects failed');
+            const failures: { name: string, id: () => {}, effects: () => Observable<string>, message: RegExp }[] = [
+                { name: "the effects", id: () => 'request', effects: () => { throw error; }, message: /Effects failed/ },
+                { name: "an identifier that can't be serialized", id: () => ({ size: BigInt(1) }), effects: () => NEVER, message: /BigInt/ }
+            ];
+
+            failures.forEach(({ name, id, effects, message }) => {
+                it(`${name}: the feedback loop errors and stops its other effects`, function () {
+                    const states = new Subject<boolean>();
+                    const running = new Set<string>();
+                    const errors: Error[] = [];
+                    const running$ = (request: string): Observable<string> => defer(() => {
+                        running.add(request);
+                        return NEVER;
+                    }).pipe(track({ onDispose: () => { running.delete(request); } }));
+                    Feedbacks.reactWithLatest(
+                        (isFailing: boolean) => [
+                            { id: 'before', request: 'before' },
+                            ...(isFailing ? [{ id: id(), request: 'failing' }, { id: 'after', request: 'after' }] : [])
+                        ],
+                        (request: string) => request === 'failing' ? effects() : running$(request)
+                    )(states).subscribe({ error: e => { errors.push(e); } });
+
+                    states.next(false);
+                    expect(Array.from(running)).to.deep.equal(['before']);
+                    states.next(true);
+
+                    expect(errors.length).to.equal(1);
+                    expect(errors[0].message).to.match(message);
+                    expect(running.size).to.equal(0);
+                    expect(states.observed).to.equal(false);
+                });
+            });
+
+            it("the system retries a feedback loop whose effects throw", function () {
+                const testScheduler = new TestScheduler(assertDeepEqual);
+                const attemptFrames: number[] = [];
+
+                testScheduler.run(() => {
+                    const states = system<string, string>(
+                        'idle',
+                        (_state, event) => event,
+                        [
+                            Feedbacks.react(
+                                state => state === 'idle' ? { kind: 'load' } : null,
+                                () => {
+                                    attemptFrames.push(testScheduler.frame);
+                                    if (attemptFrames.length < 3) { throw error; }
+                                    return of('loaded');
+                                }
+                            )
+                        ],
+                        testScheduler
+                    );
+                    testScheduler.expectObservable(states, '^ 5s !').toBe('a 2999ms b', { a: 'idle', b: 'loaded' });
+                });
+
+                expect(attemptFrames).to.deep.equal([0, 1000, 3000]);
             });
         });
     });
