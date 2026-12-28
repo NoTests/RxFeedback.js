@@ -299,72 +299,83 @@ var Feedbacks;
                     requestLifetimeTracker.lifetimeByIdentifier = {};
                     Object.keys(inFlightRequests).forEach(key => { inFlightRequests[key].subscription.unsubscribe(); });
                 }
-                let subscription = state.pipe((0, map_1.map)(request))
-                    .subscribe({
-                    next: requests => {
-                        const state = requestLifetimeTracker;
+                function performEffects(requests) {
+                    const state = requestLifetimeTracker;
+                    if (state.isUnsubscribed) {
+                        return;
+                    }
+                    let lifetimeToUnsubscribeByIdentifier = Object.assign({}, state.lifetimeByIdentifier);
+                    requests.forEach(indexedRequest => {
+                        // Effects can terminate the feedback loop in the middle of this iteration.
                         if (state.isUnsubscribed) {
                             return;
                         }
-                        let lifetimeToUnsubscribeByIdentifier = Object.assign({}, state.lifetimeByIdentifier);
-                        requests.forEach(indexedRequest => {
-                            // Effects can terminate the feedback loop in the middle of this iteration.
-                            if (state.isUnsubscribed) {
+                        const requestID = (0, js_extensions_1.canonicalString)(indexedRequest.id);
+                        const request = indexedRequest.request;
+                        let requestLifetime = state.lifetimeByIdentifier[requestID];
+                        if (requestLifetime) {
+                            delete lifetimeToUnsubscribeByIdentifier[requestID];
+                            if ((0, js_extensions_1.deepEqual)(requestLifetime.latestRequest.value, request)) {
                                 return;
                             }
-                            const requestID = (0, js_extensions_1.canonicalString)(indexedRequest.id);
-                            const request = indexedRequest.request;
-                            let requestLifetime = state.lifetimeByIdentifier[requestID];
-                            if (requestLifetime) {
-                                delete lifetimeToUnsubscribeByIdentifier[requestID];
-                                if ((0, js_extensions_1.deepEqual)(requestLifetime.latestRequest.value, request)) {
-                                    return;
-                                }
-                                requestLifetime.latestRequest.next(request);
-                            }
-                            else {
-                                let subscription = new rx.Subscription();
-                                let latestRequestSubject = new rxjs_1.BehaviorSubject(request);
-                                let lifetimeIdentifier = {};
-                                state.lifetimeByIdentifier[requestID] = {
-                                    subscription: subscription,
-                                    lifetimeIdentifier: lifetimeIdentifier,
-                                    latestRequest: latestRequestSubject
-                                };
-                                let requestsSubscription = effects(request, latestRequestSubject.asObservable())
-                                    .subscribe({
-                                    next: event => {
-                                        const lifetime = state.lifetimeByIdentifier[requestID];
-                                        if (!(lifetime && lifetime.lifetimeIdentifier === lifetimeIdentifier)) {
-                                            return;
-                                        }
-                                        if (state.isUnsubscribed) {
-                                            return;
-                                        }
-                                        observer.next(event);
-                                    },
-                                    error: error => {
-                                        const lifetime = state.lifetimeByIdentifier[requestID];
-                                        if (!(lifetime && lifetime.lifetimeIdentifier === lifetimeIdentifier)) {
-                                            return;
-                                        }
-                                        if (state.isUnsubscribed) {
-                                            return;
-                                        }
-                                        observer.error(error);
+                            requestLifetime.latestRequest.next(request);
+                        }
+                        else {
+                            let subscription = new rx.Subscription();
+                            let latestRequestSubject = new rxjs_1.BehaviorSubject(request);
+                            let lifetimeIdentifier = {};
+                            state.lifetimeByIdentifier[requestID] = {
+                                subscription: subscription,
+                                lifetimeIdentifier: lifetimeIdentifier,
+                                latestRequest: latestRequestSubject
+                            };
+                            let requestsSubscription = effects(request, latestRequestSubject.asObservable())
+                                .subscribe({
+                                next: event => {
+                                    const lifetime = state.lifetimeByIdentifier[requestID];
+                                    if (!(lifetime && lifetime.lifetimeIdentifier === lifetimeIdentifier)) {
+                                        return;
                                     }
-                                });
-                                subscription.add(requestsSubscription);
-                            }
-                        });
-                        const allUnsubscribeKeys = Object.keys(lifetimeToUnsubscribeByIdentifier);
-                        allUnsubscribeKeys.forEach(key => {
-                            if (state.lifetimeByIdentifier[key]
-                                && state.lifetimeByIdentifier[key].lifetimeIdentifier === lifetimeToUnsubscribeByIdentifier[key].lifetimeIdentifier) {
-                                delete state.lifetimeByIdentifier[key];
-                            }
-                            lifetimeToUnsubscribeByIdentifier[key].subscription.unsubscribe();
-                        });
+                                    if (state.isUnsubscribed) {
+                                        return;
+                                    }
+                                    observer.next(event);
+                                },
+                                error: error => {
+                                    const lifetime = state.lifetimeByIdentifier[requestID];
+                                    if (!(lifetime && lifetime.lifetimeIdentifier === lifetimeIdentifier)) {
+                                        return;
+                                    }
+                                    if (state.isUnsubscribed) {
+                                        return;
+                                    }
+                                    observer.error(error);
+                                }
+                            });
+                            subscription.add(requestsSubscription);
+                        }
+                    });
+                    const allUnsubscribeKeys = Object.keys(lifetimeToUnsubscribeByIdentifier);
+                    allUnsubscribeKeys.forEach(key => {
+                        if (state.lifetimeByIdentifier[key]
+                            && state.lifetimeByIdentifier[key].lifetimeIdentifier === lifetimeToUnsubscribeByIdentifier[key].lifetimeIdentifier) {
+                            delete state.lifetimeByIdentifier[key];
+                        }
+                        lifetimeToUnsubscribeByIdentifier[key].subscription.unsubscribe();
+                    });
+                }
+                let subscription = state.pipe((0, map_1.map)(request))
+                    .subscribe({
+                    next: requests => {
+                        try {
+                            performEffects(requests);
+                        }
+                        catch (error) {
+                            // Thrown by `effects` or by an identifier that can't be serialized. rxjs would report it as an
+                            // unhandled error instead of passing it to the retry strategy of the feedback loop.
+                            unsubscribe();
+                            observer.error(error);
+                        }
                     },
                     error: error => {
                         const state = requestLifetimeTracker;

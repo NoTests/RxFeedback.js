@@ -361,6 +361,52 @@ describe("System", function () {
                 }
             });
         });
+        describe("errors thrown while requests are handled", function () {
+            const error = new Error('Effects failed');
+            const failures = [
+                { name: "the effects", id: () => 'request', effects: () => { throw error; }, message: /Effects failed/ },
+                { name: "an identifier that can't be serialized", id: () => ({ size: BigInt(1) }), effects: () => rxjs_1.NEVER, message: /BigInt/ }
+            ];
+            failures.forEach(({ name, id, effects, message }) => {
+                it(`${name}: the feedback loop errors and stops its other effects`, function () {
+                    const states = new rxjs_1.Subject();
+                    const running = new Set();
+                    const errors = [];
+                    const running$ = (request) => (0, rxjs_1.defer)(() => {
+                        running.add(request);
+                        return rxjs_1.NEVER;
+                    }).pipe(track({ onDispose: () => { running.delete(request); } }));
+                    __1.Feedbacks.reactWithLatest((isFailing) => [
+                        { id: 'before', request: 'before' },
+                        ...(isFailing ? [{ id: id(), request: 'failing' }, { id: 'after', request: 'after' }] : [])
+                    ], (request) => request === 'failing' ? effects() : running$(request))(states).subscribe({ error: e => { errors.push(e); } });
+                    states.next(false);
+                    (0, chai_1.expect)(Array.from(running)).to.deep.equal(['before']);
+                    states.next(true);
+                    (0, chai_1.expect)(errors.length).to.equal(1);
+                    (0, chai_1.expect)(errors[0].message).to.match(message);
+                    (0, chai_1.expect)(running.size).to.equal(0);
+                    (0, chai_1.expect)(states.observed).to.equal(false);
+                });
+            });
+            it("the system retries a feedback loop whose effects throw", function () {
+                const testScheduler = new testing_1.TestScheduler(assertDeepEqual);
+                const attemptFrames = [];
+                testScheduler.run(() => {
+                    const states = (0, __1.system)('idle', (_state, event) => event, [
+                        __1.Feedbacks.react(state => state === 'idle' ? { kind: 'load' } : null, () => {
+                            attemptFrames.push(testScheduler.frame);
+                            if (attemptFrames.length < 3) {
+                                throw error;
+                            }
+                            return (0, rxjs_1.of)('loaded');
+                        })
+                    ], testScheduler);
+                    testScheduler.expectObservable(states, '^ 5s !').toBe('a 2999ms b', { a: 'idle', b: 'loaded' });
+                });
+                (0, chai_1.expect)(attemptFrames).to.deep.equal([0, 1000, 3000]);
+            });
+        });
     });
     describe("system", function () {
         const increment = { kind: 'increment' };
